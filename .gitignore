@@ -19,3 +19,6 @@ data/raw/*.parquet
 # Scraped listing data: stays on this machine, never published
 data/raw/listings_surabaya/
 data/interim/
+
+# HDX country-wide boundaries (1.7 GB); the Surabaya cut is in data/processed/
+data/raw/boundaries/

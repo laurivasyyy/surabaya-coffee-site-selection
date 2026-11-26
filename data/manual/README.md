@@ -20,4 +20,6 @@ The 153 kelurahan used as search areas. Names and codes from Surabaya's open-dat
 ## Open data
 - Overture Maps Places (CDLA Permissive 2.0 / Apache 2.0): used to borrow coordinates by name matching.
 - OpenStreetMap (ODbL): roads for street-to-district matching; universities, offices, malls as demand drivers.
-- HDX COD-AB boundaries and BPS Kota Surabaya population.
+- HDX COD-AB boundaries
+- BPS Kota Surabaya population 
+penduduk-surabaya-per-kecamatan-2025.csv: BPS Kota Surabaya, “Banyaknya Penduduk per Kecamatan Menurut Jenis Kelamin (Jiwa)”, 2025. Cleaned by src/prepare_population.py
