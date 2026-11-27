@@ -1,8 +1,8 @@
 /* =====================================================================
    03_build_clean.sql
    Purpose : typed, constrained copy of the raw layer; rows that fail a rule go to a rejects table
-   Source  : raw.places_located, raw.population_kecamatan
-             ->  clean.places, clean.places_rejected, clean.population_kecamatan
+   Source  : raw.places_located, raw.population_kecamatan, raw.places_kecamatan_weights
+             ->  clean.places, clean.places_rejected, clean.population_kecamatan, clean.places_kecamatan_weights
    ===================================================================== */
 
 USE surabaya_coffee;
@@ -10,7 +10,7 @@ GO
 
 SELECT DB_NAME() AS connected_to;
 
-DROP TABLE IF EXISTS #typed;
+DROP TABLE IF EXISTS clean.stage_places_typed;
 SELECT
     r.place_key                                              AS raw_place_key,
     NULLIF(LTRIM(RTRIM(r.place_key)), '')                    AS place_key,
@@ -32,13 +32,12 @@ SELECT
     NULLIF(r.street_type, '')                                AS street_type,
     NULLIF(r.precision_tier, '')                             AS precision_tier,
     NULLIF(r.kecamatan, '')                                  AS kecamatan,
-    NULLIF(r.kecamatan_source, '')                           AS kecamatan_source
-INTO #typed
+    NULLIF(r.kecamatan_source, '')                           AS kecamatan_source,
+    CAST(NULL AS VARCHAR(60))                                AS reject_reason
+INTO clean.stage_places_typed
 FROM raw.places_located AS r;
 
-ALTER TABLE #typed ADD reject_reason VARCHAR(60) NULL;
-
-UPDATE #typed
+UPDATE clean.stage_places_typed
 SET reject_reason = CASE
     WHEN place_key IS NULL OR LEN(place_key) <> 12                     THEN 'bad place_key'
     WHEN name IS NULL                                                  THEN 'missing name'
@@ -56,6 +55,9 @@ SET reject_reason = CASE
     ELSE NULL
 END;
 
+GO
+
+DROP TABLE IF EXISTS clean.places_kecamatan_weights;
 DROP TABLE IF EXISTS clean.places;
 CREATE TABLE clean.places (
     place_key            CHAR(12)       NOT NULL,
@@ -80,7 +82,7 @@ CREATE TABLE clean.places (
     CONSTRAINT ck_places_reviews CHECK (reviews >= 0),
     CONSTRAINT ck_places_n_search_batches CHECK (n_search_batches >= 1),
     CONSTRAINT ck_places_precision_tier CHECK (precision_tier IN ('exact', 'street', 'district', 'none', 'outside')),
-    CONSTRAINT ck_places_kecamatan_source CHECK (kecamatan_source IN ('boundary', 'address', 'geocoder')),
+    CONSTRAINT ck_places_kecamatan_source CHECK (kecamatan_source IN ('boundary', 'address', 'street', 'split', 'geocoder')),
     CONSTRAINT ck_places_locate_method CHECK (locate_method IN ('plus_code', 'overture', 'fuzzy', 'house_no', 'street', 'ov_street')),
     CONSTRAINT ck_places_point CHECK (
         (lat IS NULL AND lng IS NULL)
@@ -95,14 +97,18 @@ SELECT
     place_key, name, category, reviews, address, plus_code, price_band, status_at_collection,
     n_search_batches, lat, lng, method, street, street_diag_km, street_type, precision_tier,
     kecamatan, kecamatan_source
-FROM #typed
+FROM clean.stage_places_typed
 WHERE reject_reason IS NULL;
+
+GO
 
 DROP TABLE IF EXISTS clean.places_rejected;
 SELECT raw_place_key, name, reject_reason
 INTO clean.places_rejected
-FROM #typed
+FROM clean.stage_places_typed
 WHERE reject_reason IS NOT NULL;
+
+GO
 
 /* ---------- clean.population_kecamatan ---------- */
 DROP TABLE IF EXISTS clean.population_kecamatan;
@@ -121,6 +127,34 @@ SELECT
     CAST(population_year AS SMALLINT)
 FROM raw.population_kecamatan;
 
+GO
+
+/* ---------- clean.places_kecamatan_weights ---------- */
+-- One row per place and kecamatan; weights add up to 1 per place. District totals use SUM(weight).
+DROP TABLE IF EXISTS clean.places_kecamatan_weights;
+CREATE TABLE clean.places_kecamatan_weights (
+    place_key        CHAR(12)      NOT NULL,
+    kecamatan        NVARCHAR(50)  NOT NULL,
+    weight           DECIMAL(6, 4) NOT NULL,
+    kecamatan_source VARCHAR(10)   NOT NULL,
+    CONSTRAINT pk_places_kecamatan_weights PRIMARY KEY (place_key, kecamatan),
+    CONSTRAINT fk_places_kecamatan_weights_places FOREIGN KEY (place_key) REFERENCES clean.places (place_key),
+    CONSTRAINT fk_places_kecamatan_weights_population
+        FOREIGN KEY (kecamatan) REFERENCES clean.population_kecamatan (kecamatan),
+    CONSTRAINT ck_places_kecamatan_weights_weight CHECK (weight > 0 AND weight <= 1)
+);
+
+INSERT INTO clean.places_kecamatan_weights (place_key, kecamatan, weight, kecamatan_source)
+SELECT
+    LTRIM(RTRIM(place_key)),
+    LTRIM(RTRIM(kecamatan)),
+    CAST(weight AS DECIMAL(6, 4)),
+    LTRIM(RTRIM(kecamatan_source))
+FROM raw.places_kecamatan_weights;
+
+GO
+
+-- checks
 SELECT
     (SELECT COUNT(*) FROM raw.places_located)    AS raw_rows,
     (SELECT COUNT(*) FROM clean.places)          AS clean_rows,
@@ -148,3 +182,20 @@ LEFT JOIN clean.population_kecamatan AS k
     ON k.kecamatan = p.kecamatan
 WHERE p.kecamatan IS NOT NULL
   AND k.kecamatan IS NULL;
+
+-- CHECK 5: weights add up to 1 for every place (rounding tolerance 0.001). Expect 0 rows.
+SELECT place_key, SUM(weight) AS total_weight
+FROM clean.places_kecamatan_weights
+GROUP BY place_key
+HAVING ABS(SUM(weight) - 1) > 0.001;
+
+-- CHECK 6: weighted total = number of places with a kecamatan (expect equal; ~15,113)
+SELECT
+    CAST(SUM(w.weight) AS DECIMAL(10, 1))                                  AS weighted_places,
+    (SELECT COUNT(*) FROM clean.places WHERE kecamatan IS NOT NULL)        AS places_with_kecamatan
+FROM clean.places_kecamatan_weights AS w;
+
+GO
+
+-- staging table no longer needed
+DROP TABLE IF EXISTS clean.stage_places_typed;

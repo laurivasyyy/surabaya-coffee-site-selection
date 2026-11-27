@@ -34,7 +34,7 @@ def parse_reviews(text):
     if not match:
         return None
     number, suffix = match.groups()
-    if suffix:  # abbreviated: comma is a decimal mark
+    if suffix: 
         return int(float(number.replace(",", ".")) * {"k": 1_000, "m": 1_000_000}[suffix.lower()])
     return int(number.replace(".", "").replace(",", ""))
 
@@ -61,7 +61,7 @@ def parse_row(row):
         elif value in STATUS_WORDS:
             place["status_at_collection"] = value
         elif value.startswith("·") or re.search(r"\d\.\d\d\s?[ap]m", value):
-            continue                      # opening-hours fragment: not used
+            continue                      
         elif not place["address"]:
             place["address"] = value
     code = PLUS_CODE.search(place["address"])

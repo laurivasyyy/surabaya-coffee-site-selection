@@ -1,0 +1,21 @@
+USE surabaya_coffee;
+
+-- how many weight rows have a key that is not in clean.places?
+SELECT COUNT(*) AS unmatched_weight_rows
+FROM raw.places_kecamatan_weights AS w
+LEFT JOIN clean.places AS p
+    ON p.place_key = LTRIM(RTRIM(w.place_key))
+WHERE p.place_key IS NULL;
+
+-- show 5 of them, with their length in characters and bytes and the code of the first character
+SELECT TOP (5)
+    w.place_key,
+    LEN(w.place_key)                AS n_chars,
+    DATALENGTH(w.place_key)         AS n_bytes,
+    UNICODE(LEFT(w.place_key, 1))   AS first_char_code,
+    w.kecamatan,
+    w.weight
+FROM raw.places_kecamatan_weights AS w
+LEFT JOIN clean.places AS p
+    ON p.place_key = LTRIM(RTRIM(w.place_key))
+WHERE p.place_key IS NULL;

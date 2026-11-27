@@ -59,7 +59,6 @@ def norm(s):
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", str(s).lower())).strip()
 
 
-# Google shortens direction and place words in addresses; OpenStreetMap writes them in full.
 ABBREVIATIONS = {r"Tim\.": "Timur", r"Bar\.": "Barat", r"Sel\.": "Selatan", r"Utr\.": "Utara",
                  r"Gn\.": "Gunung", r"Kp\.": "Kampung", r"Tj\.": "Tanjung", r"Tlk\.": "Teluk",
                  r"Pd\.": "Pondok", r"Ds\.": "Desa", r"Mayjend\.?": "Mayjen", r"Jend\.": "Jenderal",
@@ -134,8 +133,12 @@ def step_match():
     # 1b Overture: same normalised name, accepted only when unambiguous
     o = pq.read_table(OVERTURE, columns=["id", "names", "addresses", "geometry"]).to_pandas()
     o["n"] = o["names"].map(lambda d: norm((d or {}).get("primary", "")))
+    # addr: all address lines, lowercased, for "does it mention this street" checks
+    # addr_first: the first address line in its original case, for the street parser (abbreviations are case-sensitive)
     o["addr"] = o["addresses"].map(
         lambda a: " ".join((x.get("freeform") or "") for x in a).lower() if a is not None else "")
+    o["addr_first"] = o["addresses"].map(
+        lambda a: (a[0].get("freeform") or "") if a is not None and len(a) else "")
     import shapely.wkb
     pts = o["geometry"].map(lambda g: shapely.wkb.loads(bytes(g)))
     o["olat"], o["olng"] = pts.map(lambda g: g.y), pts.map(lambda g: g.x)
@@ -164,8 +167,8 @@ def step_match():
     p["house_no"] = p["address"].map(house_no_of)
 
     # Overture as a street gazetteer: its own addresses parsed with the same street rules
-    o["street"] = o["addr"].map(lambda a: street_of(a.split("|")[0]) if a else None)
-    o["house_no"] = o["addr"].map(lambda a: house_no_of(a.split("|")[0]) if a else None)
+    o["street"] = o["addr_first"].map(lambda a: street_of(a) if a else None)
+    o["house_no"] = o["addr_first"].map(lambda a: house_no_of(a) if a else None)
     o_streets = {k: g for k, g in o[o["street"].notna()].groupby("street")}
 
     from rapidfuzz import fuzz
