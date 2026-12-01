@@ -5,6 +5,7 @@ Steps (run in order):
     python src/locate_places.py geocode   # unique streets via Nominatim, 1 request/s, resumable (~70 min)
     python src/locate_places.py combine   # merge, assign precision tier, print the located-share gate
     python src/locate_places.py sample    # 50-place stratified spot-check sheet
+    python src/locate_places.py recheck   # fresh 20 exact places, to retest after a rule change
 
 Outputs go to data/interim/ (gitignored: they are derived from the Google listings).
 
@@ -40,12 +41,16 @@ STREETS = INTERIM / "streets_to_geocode.csv"
 CACHE = INTERIM / "geocode_cache.json"
 OUT = INTERIM / "places_located.csv"
 OV_STREETS = INTERIM / "overture_streets.csv"
+STREET_KEC = INTERIM / "street_kecamatan_shares.csv"
+WEIGHTS = INTERIM / "places_kecamatan_weights.csv"
 SPOT = INTERIM / "spot_check_50.csv"
 KECAMATAN_SHAPES = ROOT / "data" / "processed" / "surabaya_kecamatan.geojson"   # from src/prepare_boundaries.py
 
 CITY_LAT, CITY_LNG = -7.2575, 112.7521          # reference point for short plus codes
 BBOX = (112.58, -7.36, 112.86, -7.18)            # lon_min, lat_min, lon_max, lat_max (same as Overture download)
 MAX_STREET_KM = 1.0
+MAJORITY = 0.8             # a street is "in" one kecamatan when >= 80% of its Overture places are there
+MIN_SHARE = 0.1            # split streets: kecamatan holding < 10% of the street are ignored, then weights renormalised
 MAX_HOUSE_GAP = -1         # house-number match DISABLED: 66% within 250 m on the plus-code test (KPI needs 80%)
 FUZZY_MIN = 90             # rapidfuzz token_set_ratio needed for a same-street name match
 GATE = 0.70
@@ -200,6 +205,16 @@ def step_match():
                          "diag_km": round(km(g["olat"].min(), g["olng"].min(), g["olat"].max(), g["olng"].max()), 3)})
     pd.DataFrame(rows).to_csv(OV_STREETS, index=False)
 
+    # which kecamatan each street runs through, judged by where its Overture places are
+    import geopandas as gpd
+    shapes = gpd.read_file(KECAMATAN_SHAPES)[["kecamatan", "geometry"]]
+    named = o[o["street"].notna()]
+    opts = gpd.GeoDataFrame(named[["street"]], geometry=gpd.points_from_xy(named["olng"], named["olat"]), crs=shapes.crs)
+    j = gpd.sjoin(opts, shapes, how="inner", predicate="within")
+    shares = j.groupby(["street", "kecamatan"]).size().rename("n").reset_index()
+    shares["share"] = shares["n"] / shares.groupby("street")["n"].transform("sum")
+    shares.to_csv(STREET_KEC, index=False)
+
     p.to_csv(STAGE1, index=False)
     todo = p.loc[p["method"].isna() & p["street"].notna(), "street"].value_counts()
     todo.rename_axis("street").reset_index(name="n_places").to_csv(STREETS, index=False)
@@ -220,7 +235,7 @@ def nominatim(street):
     with urllib.request.urlopen(req, timeout=30) as resp:
         res = json.load(resp)
     if not res:
-        return {"found": False, "n_parts": 0}
+        return {"found": False, "n_parts": 0, "v": 2}      # v marks "asked by the current version", found or not
     roads = [r for r in res if r.get("type") in ROAD_TYPES]
     top = roads[0] if roads else res[0]                    # a road beats a mosque or bank that shares the name
     parts = [r for r in (roads or res) if (r.get("name") or "").lower() == (top.get("name") or "").lower()] or [top]
@@ -274,6 +289,26 @@ def step_combine():
         t = str(text).lower()
         return next((k for k in kec if k.lower() in t), None)
     ov = pd.read_csv(OV_STREETS).set_index("street") if OV_STREETS.exists() else pd.DataFrame()
+
+    # Address agreement (added 27 Nov after the spot check): a name match to Overture is only kept if the point
+    # lies on the street written in the address (within half the street's length + 250 m of its centre).
+    # Catches generic names like "Toko Aisyah" matched to a different shop 12 km away.
+    def agrees(r):
+        refs = []
+        g = cache.get(r["street"])
+        if g and g.get("found") and g.get("type") in ROAD_TYPES:
+            refs.append((g["lat"], g["lng"], g["diag_km"]))
+        if r["street"] in ov.index:
+            v = ov.loc[r["street"]]
+            refs.append((v["lat"], v["lng"], v["diag_km"]))
+        if not refs:
+            return True                                    # nothing to compare with: keep the match
+        return any(km(r["lat"], r["lng"], a, b) <= d / 2 + 0.25 for a, b, d in refs)
+    name_match = p["method"].isin(["overture", "fuzzy"]) & p["street"].notna()
+    rejected = name_match & ~p[name_match].apply(agrees, axis=1).reindex(p.index, fill_value=True)
+    p.loc[rejected, ["lat", "lng", "method"]] = [float("nan"), float("nan"), None]
+    print(f"name matches rejected by address agreement: {int(rejected.sum())}")
+
     for i, r in p[p["method"].isna() & p["street"].notna()].iterrows():
         g = cache.get(r["street"])
         nominatim_ok = bool(g and g.get("found") and in_bbox(g["lat"], g["lng"]) and g.get("type") in ROAD_TYPES
@@ -330,6 +365,29 @@ def step_combine():
     p.loc[p["precision"].isin(["district", "none", "outside"]), ["lat", "lng"]] = float("nan")
     p.loc[p["precision"] == "outside", ["kecamatan", "kecamatan_source"]] = None
 
+    # Long streets cross kecamatan borders, and the geocoder names the kecamatan of one segment only.
+    # For district-tier places labelled by the geocoder, use the street's spread over kecamatan instead (27 Nov).
+    sk = pd.read_csv(STREET_KEC)
+    sk = sk[sk["share"] >= MIN_SHARE].copy()
+    sk["share"] = sk["share"] / sk.groupby("street")["share"].transform("sum")
+    top = sk.sort_values("share", ascending=False).drop_duplicates("street").set_index("street")
+    redo = (p["precision"] == "district") & (p["kecamatan_source"] == "geocoder") & p["street"].isin(top.index)
+    p.loc[redo, "kecamatan"] = p.loc[redo, "street"].map(top["kecamatan"])
+    split = redo & (p["street"].map(top["share"]) < MAJORITY)
+    p.loc[redo & ~split, "kecamatan_source"] = "street"
+    p.loc[split, "kecamatan_source"] = "split"
+
+    # one row per place and kecamatan; weights add up to 1 per place (split places spread by street share)
+    single = p[p["kecamatan"].notna() & (p["kecamatan_source"] != "split")][["place_key", "kecamatan", "kecamatan_source"]]
+    single = single.assign(weight=1.0)
+    multi = p.loc[split, ["place_key", "street"]].merge(sk, on="street")[["place_key", "kecamatan", "share"]]
+    multi = multi.rename(columns={"share": "weight"}).assign(kecamatan_source="split")
+    w = pd.concat([single, multi])[["place_key", "kecamatan", "weight", "kecamatan_source"]]
+    w["weight"] = w["weight"].round(4)
+    assert (w.groupby("place_key")["weight"].sum().sub(1).abs() < 0.001).all(), "weights must add up to 1 per place"
+    w.to_csv(WEIGHTS, index=False)
+    print(f"kecamatan for district tier: {int((redo & ~split).sum())} by street majority, {int(split.sum())} split across kecamatan")
+
     p = p[OUT_COLUMNS]
     p.to_csv(OUT, index=False)
     t = p["precision"].value_counts().reindex(["exact", "street", "district", "none", "outside"]).fillna(0).astype(int)
@@ -344,22 +402,36 @@ def step_combine():
 
 
 # ---------------------------------------------------------------- step 4
-def step_sample():
+def step_sample(plan=(("exact", 20), ("street", 20), ("district", 10)), seed=42, out=None):
     p = pd.read_csv(OUT)
     parts = []
-    for tier, n in [("exact", 20), ("street", 20), ("district", 10)]:
+    for tier, n in plan:
         g = p[p["precision"] == tier]
-        parts.append(g.sample(min(n, len(g)), random_state=42))
+        parts.append(g.sample(min(n, len(g)), random_state=seed))
     s = pd.concat(parts)[["place_key", "name", "address", "precision", "method", "lat", "lng", "kecamatan"]]
     s["checked_on"] = ""        # e.g. openstreetmap.org
     s["within_250m"] = ""       # yes / no / unknown  (district rows: is the district right? yes / no)
     s["note"] = ""
-    s.to_csv(SPOT, index=False)
-    print(f"wrote {len(s)} rows to {SPOT.relative_to(ROOT)}")
+    out = out or SPOT
+    s.to_csv(out, index=False)
+    print(f"wrote {len(s)} rows to {out.relative_to(ROOT)}")
+
+
+def step_recheck():
+    """Fresh 20 exact places (new seed, none from the first sheet) to test the address-agreement rule."""
+    first = set(pd.read_csv(SPOT)["place_key"])
+    p = pd.read_csv(OUT)
+    g = p[(p["precision"] == "exact") & ~p["place_key"].isin(first)]
+    s = g.sample(20, random_state=2026)[["place_key", "name", "address", "precision", "method", "lat", "lng", "kecamatan"]]
+    s["checked_on"], s["within_250m"], s["note"] = "", "", ""
+    out = INTERIM / "spot_check_exact_retest.csv"
+    s.to_csv(out, index=False)
+    print(f"wrote {len(s)} rows to {out.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
-    steps = {"match": step_match, "geocode": step_geocode, "combine": step_combine, "sample": step_sample}
+    steps = {"match": step_match, "geocode": step_geocode, "combine": step_combine, "sample": step_sample,
+             "recheck": step_recheck}
     if len(sys.argv) != 2 or sys.argv[1] not in steps:
         sys.exit(__doc__)
     steps[sys.argv[1]]()
